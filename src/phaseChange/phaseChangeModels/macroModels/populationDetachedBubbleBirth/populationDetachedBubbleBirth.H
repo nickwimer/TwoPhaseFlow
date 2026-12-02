@@ -184,6 +184,21 @@ private:
     // it as overflowWithoutRoomPower.
     word inactiveAreaHeat_;
 
+    // Held-energy growth. A site's release cycle caps the rate at which it
+    // turns heat into bubbles: after each release it waits for the bubble to
+    // clear its shielding cylinder, then for the rearm delay and the
+    // activation persistence, however much energy it holds. Heat beyond
+    // that cap accumulates in boilingEnergy_ and never becomes vapor. With
+    // heldEnergyGrowth on, a site that rearms holding more than
+    // heldEnergyReserve beyond the latent energy of the bubble it drew
+    // enlarges that bubble to take the excess, up to a diameter of
+    // heldEnergyDiameterMax. A site below its cap rarely holds that much, so
+    // its bubbles keep their drawn sizes; a site above it releases larger
+    // bubbles until it carries its heat.
+    Switch heldEnergyGrowth_;
+    scalar heldEnergyReserve_;
+    scalar heldEnergyDiameterMax_;
+
     Switch writeDiagnostics_;
     Switch writeHandoffAudit_;
     word diagnosticPrefix_;
@@ -263,6 +278,7 @@ private:
     void validateControls() const;
     void buildSiteStencils();
     void buildReleaseStencil(const label siteI, const scalar radius);
+    void growReleaseStencil(const label siteI, const scalar timeValue);
     scalar hashUniform
     (
         const label siteI,

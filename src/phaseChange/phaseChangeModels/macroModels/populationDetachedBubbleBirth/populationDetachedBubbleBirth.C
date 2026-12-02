@@ -238,6 +238,22 @@ Foam::populationDetachedBubbleBirth::populationDetachedBubbleBirth
     (
         modelDict().lookupOrDefault<word>("inactiveAreaHeat", "none")
     ),
+    heldEnergyGrowth_
+    (
+        modelDict().lookupOrDefault<Switch>("heldEnergyGrowth", false)
+    ),
+    heldEnergyReserve_
+    (
+        modelDict().lookupOrDefault<scalar>("heldEnergyReserve", 0.0)
+    ),
+    heldEnergyDiameterMax_
+    (
+        modelDict().lookupOrDefault<scalar>
+        (
+            "heldEnergyDiameterMax",
+            departureDiameterMax_
+        )
+    ),
     writeDiagnostics_
     (
         modelDict().lookupOrDefault<Switch>("writeDiagnostics", true)
@@ -509,6 +525,9 @@ Foam::populationDetachedBubbleBirth::populationDetachedBubbleBirth
             << ", evaporationFractionTablePoints="
             << evaporationFractionSuperheat_.size()
             << ", inactiveAreaHeat=" << inactiveAreaHeat_
+            << ", heldEnergyGrowth=" << heldEnergyGrowth_
+            << ", heldEnergyReserve=" << heldEnergyReserve_
+            << ", heldEnergyDiameterMax=" << heldEnergyDiameterMax_
             << endl;
     }
 }
@@ -817,6 +836,35 @@ void Foam::populationDetachedBubbleBirth::validateControls() const
         FatalErrorInFunction
             << "inactiveAreaHeat " << inactiveAreaHeat_
             << " needs the wall boiling closure"
+            << exit(FatalError);
+    }
+    if (heldEnergyGrowth_ && wallBoilingClosure_ == "none")
+    {
+        FatalErrorInFunction
+            << "heldEnergyGrowth needs the wall boiling closure, whose heat"
+            << " is the energy a site holds"
+            << exit(FatalError);
+    }
+    if
+    (
+        heldEnergyGrowth_
+     && (
+            heldEnergyReserve_ < 0
+         || heldEnergyDiameterMax_ < 2.0*departureRadius_
+         || (
+                departureDiameterDistribution_ != "fixed"
+             && heldEnergyDiameterMax_ < departureDiameterMax_
+            )
+        )
+    )
+    {
+        FatalErrorInFunction
+            << "heldEnergyGrowth needs heldEnergyReserve >= 0 and"
+            << " heldEnergyDiameterMax no smaller than any drawn diameter;"
+            << " found heldEnergyReserve=" << heldEnergyReserve_
+            << " heldEnergyDiameterMax=" << heldEnergyDiameterMax_
+            << " departureDiameter=" << 2.0*departureRadius_
+            << " departureDiameterMax=" << departureDiameterMax_
             << exit(FatalError);
     }
     if
@@ -1283,13 +1331,65 @@ void Foam::populationDetachedBubbleBirth::resetSite
     // everything the site measures while it waits and charges refers to it.
     nextActivationTime_[siteI] =
         timeValue + rearmDelay(siteI) + drawWaitingTime(siteI, cycleId_[siteI]);
-    if (departureDiameterDistribution_ != "fixed")
+    // With held-energy growth the stencil is rebuilt every cycle, for fixed
+    // diameters too, so that a grown bubble does not carry over.
+    if (departureDiameterDistribution_ != "fixed" || heldEnergyGrowth_)
     {
         buildReleaseStencil
         (
             siteI,
             0.5*drawDepartureDiameter(siteI, cycleId_[siteI] + 1)
         );
+        if (heldEnergyGrowth_)
+        {
+            growReleaseStencil(siteI, timeValue);
+        }
+    }
+}
+
+void Foam::populationDetachedBubbleBirth::growReleaseStencil
+(
+    const label siteI,
+    const scalar timeValue
+)
+{
+    // heldEnergyGrowth: the bubble just drawn takes the energy the site holds
+    // beyond heldEnergyReserve, when that is more than the drawn bubble
+    // needs. The radius grows with the cube root of the energy ratio, up to
+    // heldEnergyDiameterMax; the rebuilt stencil then sets the exact latent
+    // target, so the energy balance stays exact. Every processor holds the
+    // same site state, so all of them grow the same sites, as
+    // buildReleaseStencil requires.
+    const scalar drawnRadius = siteDepartureRadius_[siteI];
+    const scalar drawnTarget = targetLatentEnergy_[siteI];
+    const scalar excess = boilingEnergy_[siteI] - heldEnergyReserve_;
+    if (drawnTarget <= SMALL || excess <= drawnTarget)
+    {
+        return;
+    }
+    const scalar radius = min
+    (
+        drawnRadius*std::cbrt(excess/drawnTarget),
+        0.5*heldEnergyDiameterMax_
+    );
+    if (radius <= drawnRadius)
+    {
+        return;
+    }
+    buildReleaseStencil(siteI, radius);
+    if (Pstream::master())
+    {
+        Info<< "POPULATION_SITE_GROWTH"
+            << " site=" << siteI
+            << " cycle=" << cycleId_[siteI] + 1
+            << " time=" << timeValue
+            << " drawnRadius=" << drawnRadius
+            << " departureRadius=" << siteDepartureRadius_[siteI]
+            << " heldEnergy=" << boilingEnergy_[siteI]
+            << " reserve=" << heldEnergyReserve_
+            << " drawnTargetLatentEnergy=" << drawnTarget
+            << " targetLatentEnergy=" << targetLatentEnergy_[siteI]
+            << endl;
     }
 }
 
