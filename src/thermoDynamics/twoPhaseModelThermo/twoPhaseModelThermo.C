@@ -61,8 +61,30 @@ Foam::twoPhaseModelThermo::twoPhaseModelThermo
         ),
         U.mesh(),
         dimensionedScalar("0", dimEnergy/dimMass,0)
-    )
+    ),
+    harmonicViscosity_(false)
 {
+    // How the phases' viscosities are mixed in a cell the interface cuts:
+    // by volume fraction (arithmetic, the default), or harmonically, which
+    // gives a cell the viscosity of its two phases in series and so keeps a
+    // half-vapor cell's nearer the vapor's.
+    const word viscosityMixing
+    (
+        lookupOrDefault<word>("viscosityMixing", "arithmetic")
+    );
+    if (viscosityMixing == "harmonic")
+    {
+        harmonicViscosity_ = true;
+    }
+    else if (viscosityMixing != "arithmetic")
+    {
+        FatalIOErrorInFunction(*this)
+            << "viscosityMixing must be arithmetic or harmonic, not "
+            << viscosityMixing << exit(FatalIOError);
+    }
+    Info<< "twoPhaseModelThermo: viscosityMixing " << viscosityMixing
+        << endl;
+
     alpha2() = scalar(1) - alpha1();
 
     phase1_->thermo().validate(phase1Name_, "e");
@@ -122,8 +144,21 @@ void Foam::twoPhaseModelThermo::correct()
 {
     psi_ =
         phase1_()*phase1_->thermo().psi() + phase2_()*phase2_->thermo().psi();
-    mu_ =
-        phase1_()*phase1_->thermo().mu() + phase2_()*phase2_->thermo().mu();
+    if (harmonicViscosity_)
+    {
+        // 1/mu = alpha1/mu1 + alpha2/mu2, with alpha1 held in [0, 1] so that
+        // a small under- or overshoot cannot make the mean negative.
+        const volScalarField mu1(phase1_->thermo().mu());
+        const volScalarField mu2(phase2_->thermo().mu());
+        const volScalarField a1(min(max(phase1_(), scalar(0)), scalar(1)));
+        mu_ = mu1*mu2/(a1*mu2 + (scalar(1) - a1)*mu1);
+    }
+    else
+    {
+        mu_ =
+            phase1_()*phase1_->thermo().mu()
+          + phase2_()*phase2_->thermo().mu();
+    }
     alpha_ =
         phase1_()*phase1_->thermo().alpha()
       + phase2_()*phase2_->thermo().alpha();

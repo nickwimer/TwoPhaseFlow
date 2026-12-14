@@ -67,6 +67,11 @@ class twoPhaseModelThermo
         // he thermo for wallHeatFlux
         volScalarField he_;
 
+        //- Mix the phases' viscosities harmonically in each cell
+        //  (viscosityMixing harmonic) instead of by volume fraction
+        //  (viscosityMixing arithmetic, the default)
+        bool harmonicViscosity_;
+
 
 public:
 
