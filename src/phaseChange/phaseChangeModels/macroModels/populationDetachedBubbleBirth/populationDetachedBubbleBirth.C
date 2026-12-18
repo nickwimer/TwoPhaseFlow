@@ -254,6 +254,18 @@ Foam::populationDetachedBubbleBirth::populationDetachedBubbleBirth
             departureDiameterMax_
         )
     ),
+    siteSeeding_
+    (
+        modelDict().lookupOrDefault<Switch>("siteSeeding", false)
+    ),
+    siteSeedingThreshold_
+    (
+        modelDict().lookupOrDefault<scalar>("siteSeedingThreshold", 0.0)
+    ),
+    siteSeedingShare_
+    (
+        modelDict().lookupOrDefault<scalar>("siteSeedingShare", 0.5)
+    ),
     writeDiagnostics_
     (
         modelDict().lookupOrDefault<Switch>("writeDiagnostics", true)
@@ -303,6 +315,11 @@ Foam::populationDetachedBubbleBirth::populationDetachedBubbleBirth
     cumulativeBoilingEnergy_(),
     cumulativeBoilingBubbleEnergy_(),
     cumulativeLiquidHeatingEnergy_(),
+    siteSeeded_(),
+    siteSeededBy_(),
+    siteSeedTime_(),
+    seedTransferEnergy_(),
+    seedTransferTotal_(0.0),
     cumulativeDisplacedLiquidVolume_(0.0),
     cumulativeBirthVaporVolume_(0.0),
     activeReleaseMask_
@@ -444,6 +461,10 @@ Foam::populationDetachedBubbleBirth::populationDetachedBubbleBirth
     cumulativeBoilingEnergy_.setSize(nSites, 0.0);
     cumulativeBoilingBubbleEnergy_.setSize(nSites, 0.0);
     cumulativeLiquidHeatingEnergy_.setSize(nSites, 0.0);
+    siteSeeded_.setSize(nSites, 0);
+    siteSeededBy_.setSize(nSites, -1);
+    siteSeedTime_.setSize(nSites, -GREAT);
+    seedTransferEnergy_.setSize(nSites, 0.0);
 
     // A run that starts from a time directory with a site state file
     // continues the sites from it; otherwise every site starts fresh.
@@ -529,6 +550,27 @@ Foam::populationDetachedBubbleBirth::populationDetachedBubbleBirth
             << ", heldEnergyReserve=" << heldEnergyReserve_
             << ", heldEnergyDiameterMax=" << heldEnergyDiameterMax_
             << endl;
+        if (siteSeeding_)
+        {
+            // Printed only with the option on, so that a run without it
+            // prints what it always did. The site list lets a log be
+            // checked against the rule without the case's files.
+            Info<< "populationDetachedBubbleBirth site seeding: "
+                << "siteSeeding=" << siteSeeding_
+                << ", siteSeedingThreshold=" << siteSeedingThreshold_
+                << ", siteSeedingShare=" << siteSeedingShare_
+                << endl;
+            forAll(siteCentres_, siteI)
+            {
+                Info<< "POPULATION_SEEDING_SITE"
+                    << " site=" << siteI
+                    << " centre=" << siteCentres_[siteI]
+                    << " activationSuperheat="
+                    << siteActivationSuperheat_[siteI]
+                    << " seeded=" << siteSeeded_[siteI]
+                    << endl;
+            }
+        }
     }
 }
 
@@ -865,6 +907,41 @@ void Foam::populationDetachedBubbleBirth::validateControls() const
             << " heldEnergyDiameterMax=" << heldEnergyDiameterMax_
             << " departureDiameter=" << 2.0*departureRadius_
             << " departureDiameterMax=" << departureDiameterMax_
+            << exit(FatalError);
+    }
+    if
+    (
+        siteSeeding_
+     && (
+            wallBoilingClosure_ == "none"
+         || inactiveAreaHeat_ != "liquidThenNearestSiteWithRoom"
+        )
+    )
+    {
+        FatalErrorInFunction
+            << "siteSeeding needs the wall boiling closure, whose heat is"
+            << " the energy a site holds, and inactiveAreaHeat"
+            << " liquidThenNearestSiteWithRoom, which carries the heat of"
+            << " the sites not yet switched on; found wallBoilingClosure "
+            << wallBoilingClosure_ << " and inactiveAreaHeat "
+            << inactiveAreaHeat_
+            << exit(FatalError);
+    }
+    if
+    (
+        siteSeeding_
+     && (
+            siteSeedingThreshold_ <= 0
+         || siteSeedingShare_ <= 0
+         || siteSeedingShare_ > 1
+        )
+    )
+    {
+        FatalErrorInFunction
+            << "siteSeeding needs siteSeedingThreshold > 0 and"
+            << " siteSeedingShare in (0, 1]; found siteSeedingThreshold="
+            << siteSeedingThreshold_
+            << " siteSeedingShare=" << siteSeedingShare_
             << exit(FatalError);
     }
     if
@@ -1309,6 +1386,224 @@ Foam::scalar Foam::populationDetachedBubbleBirth::siteEvaporationFraction
     return 1;
 }
 
+bool Foam::populationDetachedBubbleBirth::siteIsActive
+(
+    const label siteI,
+    const scalar meanWallSuperheat
+) const
+{
+    return
+        (siteSeeding_ && siteSeeded_[siteI])
+     || meanWallSuperheat + SMALL >= siteActivationSuperheat_[siteI];
+}
+
+Foam::scalar Foam::populationDetachedBubbleBirth::siteExcessEnergy
+(
+    const label siteI
+) const
+{
+    // What the site holds, less what the bubble it is charging, creating or
+    // will charge next still needs: minus the room of
+    // liquidThenNearestSiteWithRoom.
+    const scalar need =
+        targetLatentEnergy_[siteI]
+      - (
+            siteState_[siteI] == CREATING_DETACHED_BUBBLE
+          ? consumedLatentEnergy_[siteI]
+          : scalar(0)
+        );
+    return boilingEnergy_[siteI] + storedEnergy_[siteI] - need;
+}
+
+Foam::label Foam::populationDetachedBubbleBirth::seedSites
+(
+    const UList<bool>& activeInStep,
+    const scalar timeValue
+)
+{
+    const label nSites = siteCentres_.size();
+
+    // A site switched on in this pass counts as active for the sites after
+    // it, but gives nothing itself before the next step.
+    boolList active(activeInStep);
+    label blockedSites = 0;
+
+    auto distanceSqr = [&](const label a, const label b)
+    {
+        const vector d = siteCentres_[a] - siteCentres_[b];
+        return sqr(d.x()) + sqr(d.y());
+    };
+    // Nearer by more than rounding: sites at equal distances on a regular
+    // layout then go by site number, the lower first, on every processor
+    // and in a check of the log alike.
+    auto nearer = [](const scalar candidateSqr, const scalar bestSqr)
+    {
+        return candidateSqr < bestSqr*(scalar(1) - 1e-9);
+    };
+    auto move = [&](const label fromI, const label toI, const scalar energy)
+    {
+        boilingEnergy_[fromI] -= energy;
+        boilingEnergy_[toI] += energy;
+        seedTransferEnergy_[fromI] -= energy;
+        seedTransferEnergy_[toI] += energy;
+        seedTransferTotal_ += energy;
+    };
+
+    for (label siteI = 0; siteI < nSites; ++siteI)
+    {
+        if
+        (
+            !activeInStep[siteI]
+         || siteExcessEnergy(siteI) < siteSeedingThreshold_
+        )
+        {
+            continue;
+        }
+
+        // 1. The other active sites that lack energy for their bubble,
+        // nearest first. Each is visited once, and only this site gives in
+        // its turn, so the list is complete when the turn starts.
+        DynamicList<label> lacking(nSites);
+        forAll(active, otherI)
+        {
+            if
+            (
+                otherI != siteI
+             && active[otherI]
+             && -siteExcessEnergy(otherI)
+              > max(SMALL, 1.0e-6*targetLatentEnergy_[otherI])
+            )
+            {
+                lacking.append(otherI);
+            }
+        }
+        while
+        (
+            lacking.size()
+         && siteExcessEnergy(siteI) >= siteSeedingThreshold_
+        )
+        {
+            label pick = 0;
+            scalar pickSqr = distanceSqr(lacking[0], siteI);
+            for (label i = 1; i < lacking.size(); ++i)
+            {
+                const scalar d2 = distanceSqr(lacking[i], siteI);
+                if (nearer(d2, pickSqr))
+                {
+                    pick = i;
+                    pickSqr = d2;
+                }
+            }
+            const label otherI = lacking[pick];
+            // Keep the rest in site order.
+            for (label i = pick; i < lacking.size() - 1; ++i)
+            {
+                lacking[i] = lacking[i + 1];
+            }
+            lacking.setSize(lacking.size() - 1);
+
+            const scalar excess = siteExcessEnergy(siteI);
+            const scalar lack = -siteExcessEnergy(otherI);
+            const scalar energy =
+                min(min(lack, excess), boilingEnergy_[siteI]);
+            if (energy <= 0)
+            {
+                continue;
+            }
+            move(siteI, otherI, energy);
+            if (Pstream::master())
+            {
+                Info<< "POPULATION_SITE_PASSED"
+                    << " from=" << siteI
+                    << " to=" << otherI
+                    << " time=" << timeValue
+                    << " distance=" << Foam::sqrt(pickSqr)
+                    << " energy=" << energy
+                    << " excess=" << excess
+                    << " lack=" << lack
+                    << endl;
+            }
+        }
+
+        const scalar excess = siteExcessEnergy(siteI);
+        if (excess < siteSeedingThreshold_)
+        {
+            continue;
+        }
+
+        // 2. The nearest inactive site is switched on and takes a share.
+        label targetI = -1;
+        scalar targetSqr = GREAT;
+        DynamicList<label> candidates(nSites);
+        forAll(active, otherI)
+        {
+            if (active[otherI])
+            {
+                continue;
+            }
+            candidates.append(otherI);
+            const scalar d2 = distanceSqr(otherI, siteI);
+            if (targetI < 0 || nearer(d2, targetSqr))
+            {
+                targetI = otherI;
+                targetSqr = d2;
+            }
+        }
+        if (targetI < 0)
+        {
+            // 3. Every site is on already: the excess stays here.
+            ++blockedSites;
+            continue;
+        }
+
+        const scalar energy =
+            min(siteSeedingShare_*excess, boilingEnergy_[siteI]);
+        if (energy <= 0)
+        {
+            // Nothing of the excess can be handed over (it is not held as
+            // boiling energy): a site is not switched on empty-handed.
+            continue;
+        }
+        siteSeeded_[targetI] = 1;
+        siteSeededBy_[targetI] = siteI;
+        siteSeedTime_[targetI] = timeValue;
+        active[targetI] = true;
+        move(siteI, targetI, energy);
+
+        if (Pstream::master())
+        {
+            label activeSites = 0;
+            forAll(active, otherI)
+            {
+                if (active[otherI])
+                {
+                    ++activeSites;
+                }
+            }
+            Info<< "POPULATION_SITE_SEEDED"
+                << " site=" << targetI
+                << " by=" << siteI
+                << " time=" << timeValue
+                << " distance=" << Foam::sqrt(targetSqr)
+                << " centre=" << siteCentres_[targetI]
+                << " excess=" << excess
+                << " threshold=" << siteSeedingThreshold_
+                << " share=" << siteSeedingShare_
+                << " energy=" << energy
+                << " activeSites=" << activeSites
+                << " inactiveSites=" << nSites - activeSites
+                // The inactive sites the choice was made from.
+                << " candidates=(";
+            forAll(candidates, i)
+            {
+                Info<< (i ? " " : "") << candidates[i];
+            }
+            Info<< ")" << endl;
+        }
+    }
+    return blockedSites;
+}
+
 void Foam::populationDetachedBubbleBirth::resetSite
 (
     const label siteI,
@@ -1454,6 +1749,28 @@ std::string Foam::populationDetachedBubbleBirth::siteStateDigest() const
     }
     os  << " releaseTime=" << releaseTimes
         << " creationStartTime=" << creationStartTimes;
+    if (siteSeeding_)
+    {
+        // seedTransferEnergy_ sums to zero over the sites, so its digest is
+        // the sum of its magnitudes; seededBy counts each donor's number
+        // plus one.
+        label seeded = 0;
+        label seededBy = 0;
+        scalar seedTimes = 0;
+        scalar transferMagnitude = 0;
+        forAll(siteSeeded_, siteI)
+        {
+            seeded += siteSeeded_[siteI];
+            seededBy += siteSeededBy_[siteI] + 1;
+            seedTimes += max(siteSeedTime_[siteI], scalar(0));
+            transferMagnitude += mag(seedTransferEnergy_[siteI]);
+        }
+        os  << " seeded=" << seeded
+            << " seededBy=" << seededBy
+            << " seedTime=" << seedTimes
+            << " seedTransferIn=" << seedTransferTotal_
+            << " seedTransferAbs=" << transferMagnitude;
+    }
     return os.str();
 }
 
@@ -1512,6 +1829,18 @@ bool Foam::populationDetachedBubbleBirth::writeSiteState(Ostream& os) const
         cumulativeDisplacedLiquidVolume_
     );
     os.writeEntry("cumulativeBirthVaporVolume", cumulativeBirthVaporVolume_);
+    if (siteSeeding_)
+    {
+        // Only with the option on, so that a run without it writes the
+        // file it always did.
+        const UList<label>& seeded = siteSeeded_;
+        seeded.writeEntry("siteSeeded", os);
+        const UList<label>& seededBy = siteSeededBy_;
+        seededBy.writeEntry("siteSeededBy", os);
+        scalars("siteSeedTime", siteSeedTime_);
+        scalars("seedTransferEnergy", seedTransferEnergy_);
+        os.writeEntry("seedTransferTotal", seedTransferTotal_);
+    }
 
     os.precision(oldPrecision);
 
@@ -1680,6 +2009,26 @@ bool Foam::populationDetachedBubbleBirth::readSiteState()
         dict.get<scalar>("cumulativeDisplacedLiquidVolume");
     cumulativeBirthVaporVolume_ = dict.get<scalar>("cumulativeBirthVaporVolume");
 
+    // Site seeding. A file without these entries was saved with the option
+    // off: no site has been switched on, and the run may turn it on now.
+    if (dict.found("siteSeeded"))
+    {
+        if (!siteSeeding_)
+        {
+            FatalIOErrorInFunction(dict)
+                << "The site state in " << io.objectPath()
+                << " was saved with siteSeeding on. Without it the sites"
+                << " switched on would be inactive again and the energy"
+                << " they hold would stay there: continue with siteSeeding"
+                << " on." << exit(FatalIOError);
+        }
+        labels("siteSeeded", siteSeeded_);
+        labels("siteSeededBy", siteSeededBy_);
+        scalars("siteSeedTime", siteSeedTime_);
+        scalars("seedTransferEnergy", seedTransferEnergy_);
+        seedTransferTotal_ = dict.get<scalar>("seedTransferTotal");
+    }
+
     // The heater flux of the last step, which the coupled temperature
     // boundaries read through qr/qrNbr until this step's update.
     if (wallBoilingClosure_ != "none")
@@ -1812,8 +2161,7 @@ void Foam::populationDetachedBubbleBirth::updateSources()
             reduce(siteArea, sumOp<scalar>());
             const scalar meanSuperheat =
                 siteArea > SMALL ? superheatArea/siteArea : scalar(0);
-            prepassActive[siteI] =
-                meanSuperheat + SMALL >= siteActivationSuperheat_[siteI];
+            prepassActive[siteI] = siteIsActive(siteI, meanSuperheat);
         }
 
         // liquidThenNearestSiteWithRoom: the energy each active site still
@@ -1978,7 +2326,7 @@ void Foam::populationDetachedBubbleBirth::updateSources()
          && (
                 nearestSiteOverflow
               ? bool(prepassActive[siteI])
-              : meanWallSuperheat + SMALL >= siteActivationSuperheat_[siteI]
+              : siteIsActive(siteI, meanWallSuperheat)
             );
         // Below its activation superheat the site's area may still carry the
         // law, with all of its heat going to the liquid (inactiveAreaHeat).
@@ -2162,8 +2510,7 @@ void Foam::populationDetachedBubbleBirth::updateSources()
             const bool activationCandidate =
                 timeValue + SMALL >= nextActivationTime_[siteI]
              && !shielded
-             && meanWallSuperheat + SMALL
-                >= siteActivationSuperheat_[siteI];
+             && siteIsActive(siteI, meanWallSuperheat);
             if (activationCandidate)
             {
                 activationDuration_[siteI] += deltaT;
@@ -2722,8 +3069,12 @@ void Foam::populationDetachedBubbleBirth::updateSources()
                 << " storedEnergy=" << storedEnergy_[siteI]
                 << " targetEnergy=" << targetLatentEnergy_[siteI]
                 << " createdVolume=" << createdVaporVolume_[siteI]
-                << " targetVolume=" << targetVaporVolume_[siteI]
-                << endl;
+                << " targetVolume=" << targetVaporVolume_[siteI];
+            if (siteSeeding_)
+            {
+                Info<< " seeded=" << siteSeeded_[siteI];
+            }
+            Info<< endl;
 
             if (boilingClosure)
             {
@@ -2747,9 +3098,23 @@ void Foam::populationDetachedBubbleBirth::updateSources()
                 {
                     Info<< " receivedPower=" << receivedPower[siteI];
                 }
+                if (siteSeeding_)
+                {
+                    // Up to the last step's seeding pass, as boilingEnergy.
+                    Info<< " seedTransferEnergy="
+                        << seedTransferEnergy_[siteI];
+                }
                 Info<< endl;
             }
         }
+    }
+
+    // siteSeeding: sites holding the threshold or more pass energy on and
+    // switch on inactive sites, which are active from the next step.
+    label seedingBlockedSites = 0;
+    if (siteSeeding_)
+    {
+        seedingBlockedSites = seedSites(prepassActive, timeValue);
     }
 
     if (writeDiagnostics_ && diagnosticsStep && Pstream::master())
@@ -2770,6 +3135,17 @@ void Foam::populationDetachedBubbleBirth::updateSources()
             if (withRoom)
             {
                 Info<< " overflowWithoutRoomPower=" << overflowWithoutRoomPower;
+            }
+            if (siteSeeding_)
+            {
+                label seededSites = 0;
+                forAll(siteSeeded_, siteI)
+                {
+                    seededSites += siteSeeded_[siteI];
+                }
+                Info<< " seededSites=" << seededSites
+                    << " seedTransferIn=" << seedTransferTotal_
+                    << " seedingBlockedSites=" << seedingBlockedSites;
             }
             Info<< endl;
         }

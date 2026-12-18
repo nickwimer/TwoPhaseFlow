@@ -199,6 +199,32 @@ private:
     scalar heldEnergyReserve_;
     scalar heldEnergyDiameterMax_;
 
+    // Site seeding. With a fitted wall law the superheat fixes the heat,
+    // and a site's release cycle caps what it turns into bubbles. The
+    // surplus is held in boilingEnergy_, the wall never warms, and no
+    // further site reaches its activation superheat. With siteSeeding on,
+    // the held energy switches sites on instead. A site's excess is what it
+    // holds beyond what the bubble it is charging, creating or will charge
+    // next still needs (the room of liquidThenNearestSiteWithRoom with the
+    // sign turned). At the end of each step, every site that was active in
+    // the step and whose excess is siteSeedingThreshold or more, in site
+    // order:
+    //   1. gives the other active sites what they lack, nearest first in
+    //      the heater plane, until its excess is below the threshold;
+    //   2. if it is still at the threshold, switches on the nearest inactive
+    //      site (the lower site number on a tie) and gives it
+    //      siteSeedingShare of the excess;
+    //   3. if no inactive site is left, keeps its excess and is counted in
+    //      seedingBlockedSites of POPULATION_BOILING_BALANCE.
+    // A site switched on is active from then on, whatever its activation
+    // superheat, and follows the normal cycle. Only boilingEnergy_ moves,
+    // and a site gives only from its excess, so the bubble it is making is
+    // never starved. Every processor holds the same site state, so all of
+    // them decide alike.
+    Switch siteSeeding_;
+    scalar siteSeedingThreshold_;
+    scalar siteSeedingShare_;
+
     Switch writeDiagnostics_;
     Switch writeHandoffAudit_;
     word diagnosticPrefix_;
@@ -247,6 +273,22 @@ private:
     scalarField cumulativeBoilingEnergy_;
     scalarField cumulativeBoilingBubbleEnergy_;
     scalarField cumulativeLiquidHeatingEnergy_;
+
+    // Site seeding state. siteSeeded_ is 1 for a site that has been
+    // switched on, siteSeededBy_ the site that did it (-1 if none) and
+    // siteSeedTime_ when (-GREAT if never). seedTransferEnergy_ is the
+    // energy a site has received from other sites less what it has given
+    // them, so that for each site
+    //     cumulativeBoilingEnergy + seedTransferEnergy
+    //   = cumulativeBubbleEnergy + boilingEnergy + cumulativeLiquidHeating.
+    // Its sum over the sites is zero, so the balance over all sites above
+    // holds unchanged. seedTransferTotal_ is all the energy moved.
+    labelList siteSeeded_;
+    labelList siteSeededBy_;
+    scalarField siteSeedTime_;
+    scalarField seedTransferEnergy_;
+    scalar seedTransferTotal_;
+
     scalar cumulativeDisplacedLiquidVolume_;
     scalar cumulativeBirthVaporVolume_;
 
@@ -289,6 +331,14 @@ private:
     scalar drawWaitingTime(const label siteI, const label cycle) const;
     scalar rearmDelay(const label siteI) const;
     scalar siteEvaporationFraction(const scalar superheat) const;
+    // Whether a site carries the closure and may activate: at or above its
+    // activation superheat, or switched on by siteSeeding.
+    bool siteIsActive(const label siteI, const scalar meanWallSuperheat) const;
+    // What a site holds beyond what its current bubble still needs.
+    scalar siteExcessEnergy(const label siteI) const;
+    // The siteSeeding pass at the end of a step. Returns the number of
+    // sites at the threshold with no inactive site left to switch on.
+    label seedSites(const UList<bool>& activeInStep, const scalar timeValue);
     scalar TSat(const label celli) const;
     const char* stateName(const label state) const;
     void resetSite(const label siteI, const scalar timeValue);
